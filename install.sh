@@ -141,11 +141,22 @@ if [ "$asset" = "$bundle" ]; then
   lib="$(dirname "$dest")/lib/stenopos"
   ${SUDO} mkdir -p "$lib" || err "could not create ${lib}"
   ${SUDO} rm -rf "${lib}/std" "${lib}/stenopos_runtime.c"
+  ${SUDO} rm -f "${lib}"/stenopos_runtime.c*.o
   ${SUDO} cp -R "${top}/lib/stenopos/." "$lib/" || err "could not install to ${lib}"
   for cmd in stenopos tagma; do
     ${SUDO} install -m 0755 "${top}/bin/${cmd}" "${dest}/${cmd}" \
       || err "could not install to ${dest} (try STENOPOS_INSTALL=\$HOME/.local/bin)"
   done
+  # Build the runtime once now, while we can write ${lib}: every program links
+  # it, and a compiler run by a user who can't write there would otherwise
+  # build it into ~/.cache/stenopos (rc.7 and older stopped with "Permission
+  # denied"). Needs a C compiler, as every build does; skipped quietly without.
+  printf 'func main() -> void {\n}\n' > "${tmp}/warm.sten"
+  rt_ok=1
+  for mode in "" "--release"; do
+    ${SUDO} "${dest}/stenopos" build "${tmp}/warm.sten" "${tmp}/warm" ${mode} >/dev/null 2>&1 || rt_ok=0
+  done
+  [ "$rt_ok" = 1 ] || info "note: the runtime wasn't built now (is a C compiler installed?); the first build does it"
   # Tab completion for both commands, where each shell looks under the
   # prefix (bash-completion, zsh's site-functions, fish's vendor
   # completions). Releases before `completions` existed skip this.
