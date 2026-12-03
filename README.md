@@ -32,7 +32,7 @@ Most security bugs fall into a handful of known categories. Stenopos prevents th
 - **Borrow checker** — prevents use-after-move at compile time
 - **Checked integer overflow** — `+`/`-`/`*` trap on overflow instead of wrapping silently; `wrapping_add`/`wrapping_sub`/`wrapping_mul` opt into modular arithmetic
 - **Taint tracking** — injection attacks caught at compile time: a `@tainted` value cannot reach a `@sink` without passing through a `@sanitizer`
-- **Effects and capabilities** — a `@pure` function cannot perform I/O; a function that touches files or the network declares it (`@cap(File)`, `@cap(Network)`), and so must every caller
+- **Effect types** — `@pure`, `@io`, `@net` annotations enforced by the compiler; a `@pure` function cannot perform I/O
 - **Constant-time types** — `secret[T]` values are operated on in constant time, preventing timing side-channels
 - **Generics** — `func identity[T](T val) -> T`, monomorphization
 - **Traits** — `trait Printable { }`, `impl Printable for Point { }`, default implementations
@@ -49,7 +49,7 @@ Most security bugs fall into a handful of known categories. Stenopos prevents th
 - **Testing** — `@test` attribute, `assert_eq`, `tagma test`
 - **Cross-compilation** — `stenopos build --target aarch64` builds for **11 CPU architectures** in one command (x86_64, ARM 32/64, RISC-V, PowerPC 32/64, MIPS BE/LE, s390x) — every word size and byte order
 - **Build profiles** — `tagma build` is a fast, debuggable `draft`; `tagma build --release` is optimized, stripped, and anonymized (reads as a generic C binary)
-- **Before 1.0** — the language still changes between release candidates; each release's notes list its breaking changes
+- **Editions** — the language evolves through editions (`edition = "2026"`), so a new compiler never breaks an existing project
 
 ---
 
@@ -88,8 +88,7 @@ version = "0.1.0"
 edition = "2026"
 
 [dependencies]
-util = { path = "../util" }   # a local path dependency
-dotenv = { package = "stenopos/dotenv", version = "1.0.0", allow = ["File"] }   # from the registry: tagma dependency add stenopos/dotenv
+util = { path = "../util" }   # local path dependencies; the package registry is coming
 ```
 
 For a single file there is no project needed:
@@ -127,7 +126,7 @@ func fib(int32 n) -> int32 {
     }
     int32 a = 0
     int32 b = 1
-    for (i in 2..=n) {
+    for (i in 2..n) {
         int32 c = a + b
         a = b
         b = c
@@ -135,10 +134,11 @@ func fib(int32 n) -> int32 {
     return b
 }
 
-func main() -> void {
-    for (i in 0..=10) {
+func main() -> int32 {
+    for (i in 0..10) {
         println("fib({i}) = {fib(i)}")
     }
+    return 0
 }
 ```
 
@@ -147,47 +147,27 @@ func main() -> void {
 ## The security model
 
 ```stenopos
-import std.string.{replace}
-
 // A function returning untrusted input marks its result @tainted
-@tainted
-func user_input() -> str {
-    return arg(1)
+@tainted func user_input() -> str {
+    return request.get("name")
 }
 
-// A @sink refuses tainted data; a @sanitizer makes it safe
-@sink
-func db_query(str sql) -> void {
-    println(sql)
-}
-
-@sanitizer
-func sql_escape(str s) -> str {
-    return replace(s, "'", "''")
-}
-
-// A @pure function can't do I/O; a function that touches the
-// network or files declares it, and so must every caller
-@pure
-func checksum(str data) -> int64 {
-    int64 h = 0
-    for (i in 0..data.len()) {
-        h = h * 31 + data.byte_at(i)
-    }
-    return h
-}
-
-@cap(File)
-func save(str path, str text) -> void {
-    write_file(path, text)
-}
+// A @sink refuses tainted data — enforced at compile time
+@sink func db_query(str sql) -> void { /* ... */ }
 
 func main() -> void {
-    str name = user_input()
-    // db_query("SELECT * FROM users WHERE name = '{name}'")
-    //     error[E0400]: tainted value passed to @sink
-    db_query("SELECT * FROM users WHERE name = '{sql_escape(name)}'")
-    println("{checksum(name)}")
+    str q = "SELECT * FROM users WHERE name = '" + user_input() + "'"
+    db_query(q)                          // compile error: tainted value passed to @sink
+    db_query(sql_escape(user_input()))   // ok — sanitized first
+}
+
+// Functions declare their effects; a @pure function cannot do I/O
+@pure func hash(str data) -> uint64 {
+    // ...
+}
+
+@io @net func fetch(str url) -> str {    // must declare its effects
+    // ...
 }
 ```
 
@@ -218,12 +198,7 @@ and `SHA256SUMS` lists every asset's checksum and is itself signed.
 | `stenopos-linux-riscv64` | Linux 64-bit RISC-V binary |
 | `stenopos-linux-armv7` | Linux 32-bit ARM (hard-float) binary |
 | `stenopos-linux-s390x` | Linux 64-bit IBM Z (big-endian) binary |
-| `stenopos-bootstrap-seed-x86_64` | The compiler binary the release's source bootstraps from |
-| `stenopos_runtime.c` | The runtime the compiler links into every program |
-| `stenopos-std.tar.gz` | The standard library on its own |
-| `install.sh` | The installer |
-| `benchmarks.md`, `benchmarks.tsv` | The release's benchmark results against C |
-| `SHA256SUMS` | SHA-256 checksums for every asset |
+| `SHA256SUMS` | SHA-256 checksums for the binaries |
 | `SHA256SUMS.asc` | Signature of `SHA256SUMS` |
 | `<asset>.asc` | Signature of each individual asset |
 
