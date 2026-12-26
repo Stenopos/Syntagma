@@ -1,24 +1,38 @@
 #!/bin/sh
 #
 # Stenopos installer. Downloads the Syntagma toolchain from GitHub (stenopos,
-# tagma, the runtime and the standard library), verifies the release signature
-# against the pinned Stenopos release key and the SHA-256, and installs it.
+# tagma, the runtime and the standard library) and installs it. Which build,
+# and its SHA-256, come from the channel's signed manifest (Stenopos/toolchains,
+# design ADR-0066), checked with ssh-keygen against the pinned key that signs
+# Stenopos's packages; a release is also checked against the pinned Stenopos
+# release key with gpg.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Stenopos/Syntagma/main/install.sh | sh
+#   curl -fsSL .../install.sh | STENOPOS_CHANNEL=main sh     # the newest build of main
 #
 # Environment overrides:
-#   STENOPOS_VERSION   release tag to install (default: the newest release,
-#                     release candidates included)
+#   STENOPOS_CHANNEL   release (default) or main
+#   STENOPOS_VERSION   the build to install: a release tag, or a main build's
+#                     version or commit, while its channel still keeps it
+#                     (default: the channel's newest)
+#   STENOPOS_TOOLCHAINS_URL  where the manifests are (a mirror or a copy)
 #   STENOPOS_INSTALL   directory for the commands (default: /usr/local/bin, or
 #                     ~/.local/bin if that is not writable); the runtime and std
 #                     go in ../lib/stenopos beside it
-#   STENOPOS_REQUIRE_SIGNATURE=1   fail instead of warning when gpg is missing
+#   STENOPOS_REQUIRE_SIGNATURE=1   fail instead of warning when ssh-keygen
+#                     (8.1 or newer) or, for a release, gpg is missing
 #
 # POSIX sh, no bashisms — works under dash/ash/busybox.
 set -eu
 
 REPO="Stenopos/Syntagma"
 VERSION="${STENOPOS_VERSION:-latest}"
+CHANNEL="${STENOPOS_CHANNEL:-release}"
+TOOLCHAINS_URL="${STENOPOS_TOOLCHAINS_URL:-https://raw.githubusercontent.com/Stenopos/toolchains/main}"
+# The registry's `stenopos` publisher key (its keys/stenopos-ci.pub), which
+# signs the channel manifests. Change it here when the registry's root
+# approves a new one.
+PUBLISHER_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDWXXdMfVV0HpM3lvqCWmAKI3ONWWFcmmn08Q8zE0uwu"
 # Stenopos Release Signing primary key. Releases are signed by its CI subkey.
 RELEASE_KEY_FPR="21CBC7C3F66DFAFDD0385515E5FBD28483951BCB"
 
@@ -47,37 +61,109 @@ esac
 case "$arch" in
   x86_64|amd64)  arch="x86_64" ;;
   aarch64|arm64) arch="aarch64" ;;
+  armv7*)        arch="armv7" ;;
+  ppc64le|riscv64|s390x) ;;
   *) err "unsupported architecture '$arch'" ;;
+esac
+case "$CHANNEL" in
+  release|main) ;;
+  *) err "STENOPOS_CHANNEL must be release or main, not '$CHANNEL'" ;;
 esac
 asset="stenopos-${os}-${arch}"
 
-# --- resolve the version tag ----------------------------------------------
-if [ "$VERSION" = "latest" ]; then
-  info "Resolving the newest release..."
-  # releases/latest skips pre-releases; the list is newest first and includes them.
-  VERSION="$(dl_stdout "https://api.github.com/repos/${REPO}/releases?per_page=1" \
-    | grep '"tag_name"' | head -1 | cut -d'"' -f4)"
-  [ -n "$VERSION" ] || err "could not resolve the newest release tag"
-fi
-info "Installing Stenopos ${VERSION} (${asset})"
-
-base="https://github.com/${REPO}/releases/download/${VERSION}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# --- download the toolchain, checksums and signature -------------------------
-# Releases from rc.5 on ship one bundle (stenopos, tagma, runtime, std); older
-# releases only the stenopos binary.
-bundle="syntagma-${VERSION#v}-${os}-${arch}.tar.gz"
-dl "${base}/SHA256SUMS"     "${tmp}/SHA256SUMS"    || err "download failed: SHA256SUMS"
-if grep -q " ${bundle}\$" "${tmp}/SHA256SUMS"; then
-  asset="$bundle"
+# --- the channel's signed manifest ------------------------------------------
+# Prints "<version> <url> <file> <sha256>" for this machine's bundle of the
+# build `want` names (a version, or a commit of 7 or more digits; "" for the
+# channel's newest), from the manifest or its history; nothing if none.
+pick() {
+  awk -v want="$1" -v arch="$arch" '
+    function done() {
+      if (ver != "" && file != "" && (want == "" ? blk == 0 : (ver == want || (length(want) >= 7 && index(commit, want) == 1)))) {
+        print ver, url, file, sha; found = 1; exit
+      }
+      ver = ""; url = ""; commit = ""; file = ""; sha = ""
+    }
+    function val() { v = $0; sub(/^[^=]*= *"/, "", v); sub(/".*$/, "", v); return v }
+    BEGIN { blk = 0; tbl = "" }
+    /^\[\[history\]\]/ { done(); blk++; tbl = ""; next }
+    /^\[/ { tbl = $0; next }
+    tbl == "" && /^version = / { ver = val() }
+    tbl == "" && /^commit = /  { commit = val() }
+    tbl == "" && /^url = /     { url = val() }
+    (tbl == "[bundle." arch "]" || tbl == "[history.bundle." arch "]") && /^file = /   { file = val() }
+    (tbl == "[bundle." arch "]" || tbl == "[history.bundle." arch "]") && /^sha256 = / { sha = val() }
+    END { if (!found) done() }' "$2"
+}
+want=""
+[ "$VERSION" = "latest" ] || want="${VERSION#v}"
+manifest=0
+if dl "${TOOLCHAINS_URL}/${CHANNEL}.toml" "${tmp}/channel.toml" 2>/dev/null \
+   && dl "${TOOLCHAINS_URL}/${CHANNEL}.toml.sig" "${tmp}/channel.toml.sig" 2>/dev/null; then
+  manifest=1
+elif [ "$CHANNEL" = main ]; then
+  err "could not download the main channel's manifest from ${TOOLCHAINS_URL}"
 fi
-dl "${base}/${asset}"       "${tmp}/${asset}"      || err "download failed: ${asset}"
-dl "${base}/SHA256SUMS.asc" "${tmp}/SHA256SUMS.asc" || err "download failed: SHA256SUMS.asc"
+if [ "$manifest" = 1 ]; then
+  if have ssh-keygen && ssh-keygen -Y verify 2>&1 | grep -q namespace; then
+    printf 'stenopos-ci %s\n' "$PUBLISHER_KEY" > "${tmp}/signers"
+    ssh-keygen -Y verify -f "${tmp}/signers" -I stenopos-ci -n stenopos-toolchain \
+        -s "${tmp}/channel.toml.sig" < "${tmp}/channel.toml" >/dev/null 2>&1 \
+      || err "the ${CHANNEL} manifest is not signed by the Stenopos publisher key"
+    info "The ${CHANNEL} manifest is signed by the Stenopos publisher key."
+    signed=1
+  elif [ "${STENOPOS_REQUIRE_SIGNATURE:-0}" = "1" ]; then
+    err "ssh-keygen (OpenSSH 8.1 or newer) is required to check the ${CHANNEL} manifest (STENOPOS_REQUIRE_SIGNATURE=1)"
+  else
+    info "warning: ssh-keygen (OpenSSH 8.1 or newer) not found; the ${CHANNEL} manifest's signature was NOT checked."
+    signed=0
+  fi
+  expires="$(sed -n 's/^expires = "\(.*\)"/\1/p' "${tmp}/channel.toml")"
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  awk -v a="$now" -v b="$expires" 'BEGIN { exit !(a < b) }' \
+    || err "the ${CHANNEL} manifest expired at ${expires}: a mirror that stopped updating, or one held back"
+  got="$(pick "$want" "${tmp}/channel.toml")"
+  [ -n "$got" ] || err "the ${CHANNEL} channel has no ${want:-current} build for ${arch}"
+  set -- $got
+  VERSION="$1"; base="${2%/}"; asset="$3"; asset_sha="$4"
+  case "$asset" in */*|.*) err "the ${CHANNEL} manifest names a bad file: ${asset}" ;; esac
+  [ "$CHANNEL" = release ] && VERSION="v${VERSION#v}"
+else
+  # No release manifest yet: the newest release from GitHub's list.
+  asset_sha=""
+  signed=0
+  if [ "$VERSION" = "latest" ]; then
+    info "Resolving the newest release..."
+    # releases/latest skips pre-releases; the list is newest first and includes
+    # them (main-builds, the rolling pre-release of main's builds, is not one).
+    VERSION="$(dl_stdout "https://api.github.com/repos/${REPO}/releases?per_page=10" \
+      | grep '"tag_name"' | cut -d'"' -f4 | grep -vx main-builds | head -1)"
+    [ -n "$VERSION" ] || err "could not resolve the newest release tag"
+  fi
+  base="https://github.com/${REPO}/releases/download/${VERSION}"
+fi
+info "Installing Stenopos ${VERSION} (${os}-${arch})"
+
+# --- download the toolchain (and, for a release, its checksums and signature) --
+if [ "$CHANNEL" = release ]; then
+  base="https://github.com/${REPO}/releases/download/${VERSION}"
+  # Releases from rc.5 on ship one bundle (stenopos, tagma, runtime, std); older
+  # releases only the stenopos binary.
+  bundle="syntagma-${VERSION#v}-${os}-${arch}.tar.gz"
+  dl "${base}/SHA256SUMS"     "${tmp}/SHA256SUMS"    || err "download failed: SHA256SUMS"
+  [ -n "$asset_sha" ] || { grep -q " ${bundle}\$" "${tmp}/SHA256SUMS" && asset="$bundle"; } || true
+  dl "${base}/SHA256SUMS.asc" "${tmp}/SHA256SUMS.asc" || err "download failed: SHA256SUMS.asc"
+else
+  bundle="$asset"
+fi
+dl "${base}/${asset}" "${tmp}/${asset}" || err "download failed: ${asset}"
 
 # --- verify the signature against the pinned release key -------------------
-if have gpg; then
+if [ "$CHANNEL" = main ]; then
+  :
+elif have gpg; then
   info "Verifying release signature..."
   gh="${tmp}/gnupg"; mkdir -m 700 "$gh"
   gpg --batch --quiet --homedir "$gh" --import 2>/dev/null <<'KEY' || err "could not load the release key"
@@ -110,14 +196,23 @@ KEY
   info "Signed by the Stenopos release key ${RELEASE_KEY_FPR}."
 elif [ "${STENOPOS_REQUIRE_SIGNATURE:-0}" = "1" ]; then
   err "gpg is required to check the release signature (STENOPOS_REQUIRE_SIGNATURE=1)"
+elif [ "$signed" = 1 ]; then
+  info "note: gpg not found; the release key's signature was not checked (the signed manifest was)."
 else
   info "warning: gpg not found; the release signature was NOT checked (SHA-256 only)."
 fi
 
 # --- verify checksum -------------------------------------------------------
 info "Verifying SHA-256..."
-( cd "$tmp" && grep " ${asset}\$" SHA256SUMS | { have sha256sum && sha256sum -c - || shasum -a 256 -c -; } ) \
-  || err "checksum verification failed"
+sha_of() { if have sha256sum; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+if [ -n "$asset_sha" ]; then
+  [ "$(sha_of "${tmp}/${asset}")" = "$asset_sha" ] \
+    || err "${asset} does not match the SHA-256 its signed manifest gives"
+fi
+if [ "$CHANNEL" = release ]; then
+  ( cd "$tmp" && grep " ${asset}\$" SHA256SUMS | { have sha256sum && sha256sum -c - || shasum -a 256 -c -; } ) \
+    || err "checksum verification failed"
+fi
 
 # --- choose an install dir -------------------------------------------------
 dest="${STENOPOS_INSTALL:-/usr/local/bin}"
@@ -137,12 +232,17 @@ fi
 # --- install ---------------------------------------------------------------
 if [ "$asset" = "$bundle" ]; then
   mkdir -p "${tmp}/x" && tar -xzf "${tmp}/${asset}" -C "${tmp}/x" || err "could not unpack ${asset}"
-  top="${tmp}/x/syntagma-${VERSION#v}-${os}-${arch}"
+  top="$(find "${tmp}/x" -mindepth 1 -maxdepth 1 -type d | head -1)"
+  [ -n "$top" ] || err "${asset} holds no toolchain directory"
   lib="$(dirname "$dest")/lib/stenopos"
   ${SUDO} mkdir -p "$lib" || err "could not create ${lib}"
   ${SUDO} rm -rf "${lib}/std" "${lib}/stenopos_runtime.c"
   ${SUDO} rm -f "${lib}"/stenopos_runtime.c*.o
   ${SUDO} cp -R "${top}/lib/stenopos/." "$lib/" || err "could not install to ${lib}"
+  # What this build is (its version, X+main.<date>.<commit> for a build of
+  # main), where tagma looks for it.
+  ${SUDO} rm -f "${lib}/BUILD-INFO"
+  if [ -f "${top}/BUILD-INFO" ]; then ${SUDO} cp "${top}/BUILD-INFO" "${lib}/BUILD-INFO"; fi
   for cmd in stenopos tagma; do
     ${SUDO} install -m 0755 "${top}/bin/${cmd}" "${dest}/${cmd}" \
       || err "could not install to ${dest} (try STENOPOS_INSTALL=\$HOME/.local/bin)"
